@@ -130,6 +130,29 @@ bool SdlRenderer::isPixelFormatSupported(int videoFormat, AVPixelFormat pixelFor
     }
 }
 
+bool SdlRenderer::isRendererTextureFormatSupported(Uint32 format) const
+{
+    if (m_Renderer == nullptr) {
+        return true;
+    }
+
+    SDL_RendererInfo info;
+    if (SDL_GetRendererInfo(m_Renderer, &info) != 0) {
+        SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                    "SDL_GetRendererInfo() failed: %s",
+                    SDL_GetError());
+        return true;
+    }
+
+    for (Uint32 i = 0; i < info.num_texture_formats; i++) {
+        if (info.texture_formats[i] == format) {
+            return true;
+        }
+    }
+
+    return false;
+}
+
 bool SdlRenderer::initialize(PDECODER_PARAMETERS params)
 {
     Uint32 rendererFlags = SDL_RENDERER_ACCELERATED;
@@ -308,6 +331,8 @@ ReadbackRetry:
 
     if (m_Texture == nullptr) {
         Uint32 sdlFormat;
+        Uint32 nativeSdlFormat = SDL_PIXELFORMAT_UNKNOWN;
+        bool requireNativeSdlFormat = false;
 
         // Remember to keep this in sync with SdlRenderer::isPixelFormatSupported()!
         m_NeedsYuvToRgbConversion = false;
@@ -315,22 +340,40 @@ ReadbackRetry:
         {
         case AV_PIX_FMT_YUV420P:
         case AV_PIX_FMT_YUVJ420P:
-            sdlFormat = SDL_PIXELFORMAT_YV12;
+            nativeSdlFormat = SDL_PIXELFORMAT_YV12;
             break;
         case AV_PIX_FMT_CUDA:
+            nativeSdlFormat = SDL_PIXELFORMAT_NV12;
+            requireNativeSdlFormat = true;
+            break;
         case AV_PIX_FMT_NV12:
-            sdlFormat = SDL_PIXELFORMAT_NV12;
+            nativeSdlFormat = SDL_PIXELFORMAT_NV12;
             break;
         case AV_PIX_FMT_NV21:
-            sdlFormat = SDL_PIXELFORMAT_NV21;
+            nativeSdlFormat = SDL_PIXELFORMAT_NV21;
             break;
         default:
+            break;
+        }
+
+        if (nativeSdlFormat != SDL_PIXELFORMAT_UNKNOWN && (requireNativeSdlFormat || isRendererTextureFormatSupported(nativeSdlFormat))) {
+            sdlFormat = nativeSdlFormat;
+        }
+        else {
+            if (nativeSdlFormat != SDL_PIXELFORMAT_UNKNOWN) {
+                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                            "Performing color conversion on CPU because SDL renderer does not advertise texture format: 0x%x",
+                            nativeSdlFormat);
+            }
+            else {
+                SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
+                            "Performing color conversion on CPU due to lack of SDL support for format: %s",
+                            av_get_pix_fmt_name((AVPixelFormat)frame->format));
+            }
             SDL_LogWarn(SDL_LOG_CATEGORY_APPLICATION,
-                        "Performing color conversion on CPU due to lack of SDL support for format: %s",
-                        av_get_pix_fmt_name((AVPixelFormat)frame->format));
+                        "Uploading converted video frames as SDL_PIXELFORMAT_XRGB8888");
             sdlFormat = SDL_PIXELFORMAT_XRGB8888;
             m_NeedsYuvToRgbConversion = true;
-            break;
         }
 
         if (m_NeedsYuvToRgbConversion) {
@@ -453,6 +496,45 @@ ReadbackRetry:
         goto Exit;
 #endif
     }
+    else if (m_NeedsYuvToRgbConversion) {
+        // We created an RGB texture, so convert and upload through the locked
+        // texture buffer even if the source frame is a normally native YUV format.
+        uint8_t* pixels;
+        int texturePitch;
+
+        err = SDL_LockTexture(m_Texture, nullptr, (void**)&pixels, &texturePitch);
+        if (err < 0) {
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "SDL_LockTexture() failed: %s",
+                         SDL_GetError());
+            goto Exit;
+        }
+
+        // Create a buffer to wrap our locked texture buffer
+        m_RgbFrame->buf[0] = av_buffer_create(pixels, m_RgbFrame->height * texturePitch, ffNoopFree, nullptr, 0);
+        m_RgbFrame->data[0] = pixels;
+        m_RgbFrame->linesize[0] = texturePitch;
+
+#if LIBSWSCALE_VERSION_INT >= AV_VERSION_INT(6, 1, 100)
+        // Perform multi-threaded color conversion into the locked texture buffer
+        err = sws_scale_frame(m_SwsContext, m_RgbFrame, frame);
+#else
+        // Perform a single-threaded color conversion using the legacy swscale API
+        err = sws_scale(m_SwsContext, frame->data, frame->linesize, 0, frame->height,
+                        m_RgbFrame->data, m_RgbFrame->linesize);
+#endif
+
+        av_buffer_unref(&m_RgbFrame->buf[0]);
+        SDL_UnlockTexture(m_Texture);
+
+        if (err < 0) {
+            char string[AV_ERROR_MAX_STRING_SIZE];
+            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                         "sws_scale_frame() failed: %s",
+                         av_make_error_string(string, AV_ERROR_MAX_STRING_SIZE, err));
+            goto Exit;
+        }
+    }
     else if (frame->format == AV_PIX_FMT_YUV420P || frame->format == AV_PIX_FMT_YUVJ420P) {
         SDL_UpdateYUVTexture(m_Texture, nullptr,
                              frame->data[0],
@@ -462,7 +544,7 @@ ReadbackRetry:
                              frame->data[2],
                              frame->linesize[2]);
     }
-    else if (!m_NeedsYuvToRgbConversion) {
+    else {
 #if SDL_VERSION_ATLEAST(2, 0, 15)
         // SDL_UpdateNVTexture is not supported on all renderer backends,
         // (notably not DX9), so we must have a fallback in case it's not
@@ -519,45 +601,6 @@ ReadbackRetry:
             }
 
             SDL_UnlockTexture(m_Texture);
-        }
-    }
-    else {
-        // We have a pixel format that SDL doesn't natively support, so we must use
-        // swscale to convert the YUV frame into an RGB frame to upload to the GPU.
-        uint8_t* pixels;
-        int texturePitch;
-
-        err = SDL_LockTexture(m_Texture, nullptr, (void**)&pixels, &texturePitch);
-        if (err < 0) {
-            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
-                         "SDL_LockTexture() failed: %s",
-                         SDL_GetError());
-            goto Exit;
-        }
-
-        // Create a buffer to wrap our locked texture buffer
-        m_RgbFrame->buf[0] = av_buffer_create(pixels, m_RgbFrame->height * texturePitch, ffNoopFree, nullptr, 0);
-        m_RgbFrame->data[0] = pixels;
-        m_RgbFrame->linesize[0] = texturePitch;
-
-#if LIBSWSCALE_VERSION_INT >= AV_VERSION_INT(6, 1, 100)
-        // Perform multi-threaded color conversion into the locked texture buffer
-        err = sws_scale_frame(m_SwsContext, m_RgbFrame, frame);
-#else
-        // Perform a single-threaded color conversion using the legacy swscale API
-        err = sws_scale(m_SwsContext, frame->data, frame->linesize, 0, frame->height,
-                        m_RgbFrame->data, m_RgbFrame->linesize);
-#endif
-
-        av_buffer_unref(&m_RgbFrame->buf[0]);
-        SDL_UnlockTexture(m_Texture);
-
-        if (err < 0) {
-            char string[AV_ERROR_MAX_STRING_SIZE];
-            SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
-                         "sws_scale_frame() failed: %s",
-                         av_make_error_string(string, AV_ERROR_MAX_STRING_SIZE, err));
-            goto Exit;
         }
     }
 

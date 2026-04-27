@@ -26,6 +26,7 @@ public:
 
 private:
     void renderOverlay(Overlay::OverlayType type);
+    bool isRendererTextureFormatSupported(Uint32 format) const;
 
     static void ffNoopFree(void *opaque, uint8_t *data);
 
@@ -46,4 +47,3 @@ private:
     CUDAGLInteropHelper* m_CudaGLHelper;
 #endif
 };
-
